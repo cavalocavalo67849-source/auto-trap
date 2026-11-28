@@ -116,7 +116,7 @@ public class AutoTrap {
     }
 
     // ---------------------------------------------------------------
-    // Logica principal
+    // Logica principal (blocos primeiro, obsidian depois)
     // ---------------------------------------------------------------
     private void step(Minecraft mc) {
         WorldClient w = mc.theWorld;
@@ -139,15 +139,9 @@ public class AutoTrap {
             }
         }
 
-        // 1) lava no alvo + agua do lado (obsidian)
-        if (!obsTried) {
-            if (tryObsidian(mc, feet)) return;
-            obsTried = true;
-        }
-
         boolean pending = false;
 
-        // 2) blocos na parte de baixo (4 lados, altura dos pes)
+        // 1) blocos na parte de baixo (4 lados, altura dos pes)
         for (EnumFacing dir : SIDES) {
             BlockPos pos = feet.offset(dir);
             if (!isReplaceable(w, pos)) continue;
@@ -155,7 +149,7 @@ public class AutoTrap {
             if (blockSlot >= 0 && tryPlace(mc, pos, blockSlot) != FAIL) return;
         }
 
-        // 3) tampa na cabeca (com coluna de apoio de 2 blocos num dos lados)
+        // 2) tampa na cabeca (com coluna de apoio de 2 blocos num dos lados)
         BlockPos cap = feet.up(2);
         if (isReplaceable(w, cap)) {
             pending = true;
@@ -173,12 +167,23 @@ public class AutoTrap {
             }
         }
 
-        if (!pending) finish(mc, "trap completa!");
-        else if (++idle > 20) finish(mc, "sem alcance ou sem blocos na hotbar.");
+        // ainda faltam blocos: espera / desiste se passar muito tempo
+        if (pending) {
+            if (++idle > 20) finish(mc, "sem alcance ou sem blocos na hotbar.");
+            return;
+        }
+
+        // 3) so depois dos blocos: lava na cabeca do alvo + agua do lado (obsidian)
+        if (!obsTried) {
+            if (tryObsidian(mc, feet)) return;
+            obsTried = true;
+        }
+
+        if (lavaCover == null) finish(mc, "trap completa!");
     }
 
     // ---------------------------------------------------------------
-    // Obsidian: lava na celula do alvo, agua do lado, recolhe a agua
+    // Obsidian na CABECA: lava na celula da cabeca, agua do lado, recolhe a agua
     // ---------------------------------------------------------------
     private boolean tryObsidian(Minecraft mc, BlockPos feet) {
         WorldClient w = mc.theWorld;
@@ -188,15 +193,19 @@ public class AutoTrap {
         int waterSlot = findItemSlot(p, Items.water_bucket);
         if (lavaSlot < 0 || waterSlot < 0) return false;
 
-        BlockPos ground = feet.down();
-        if (!w.getBlockState(ground).getBlock().getMaterial().isSolid()) return false;
-        if (!w.isAirBlock(feet)) return false;
+        BlockPos head = feet.up();
+        BlockPos cap = feet.up(2);
 
-        // lado da agua: a celula vizinha mais perto de voce
+        // a tampa precisa existir e a celula da cabeca precisa estar livre
+        if (!w.getBlockState(cap).getBlock().getMaterial().isSolid()) return false;
+        if (!w.isAirBlock(head)) return false;
+
+        // lado da agua: celula vizinha da cabeca (altura da cabeca) mais perto de voce,
+        // apoiada na parede de pedra que ja foi colocada
         BlockPos bestQ = null;
         double bestD = Double.MAX_VALUE;
         for (EnumFacing dir : SIDES) {
-            BlockPos q = feet.offset(dir);
+            BlockPos q = head.offset(dir);
             if (!w.isAirBlock(q) || !w.getBlockState(q.down()).getBlock().getMaterial().isSolid()) continue;
             AxisAlignedBB qb = new AxisAlignedBB(q.getX(), q.getY(), q.getZ(),
                     q.getX() + 1, q.getY() + 1, q.getZ() + 1);
@@ -206,13 +215,14 @@ public class AutoTrap {
         }
         if (bestQ == null) return false;
 
-        int r = useBucket(mc, lavaSlot, topPoint(ground), ground, EnumFacing.UP, false);
+        // lava: clica na face de baixo da tampa -> lava cai na celula da cabeca
+        int r = useBucket(mc, lavaSlot, bottomPoint(cap), cap, EnumFacing.DOWN, false);
         if (r == 0) return true;   // ainda mirando
-        if (r < 0) return false;   // nao da, segue so com blocos
+        if (r < 0) return false;   // nao da, termina so com blocos
 
         obsPhase = 1;
         obsWater = bestQ;
-        lavaCover = feet;
+        lavaCover = head;          // se der erro, cobre a lava da cabeca
         obsTried = true;
         cooldown = DELAY_TICKS;
         return true;
@@ -278,6 +288,10 @@ public class AutoTrap {
 
     private Vec3 topPoint(BlockPos ground) {
         return new Vec3(ground.getX() + 0.5, ground.getY() + 0.99, ground.getZ() + 0.5);
+    }
+
+    private Vec3 bottomPoint(BlockPos block) {
+        return new Vec3(block.getX() + 0.5, block.getY() + 0.01, block.getZ() + 0.5);
     }
 
     // ---------------------------------------------------------------

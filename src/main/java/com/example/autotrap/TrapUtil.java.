@@ -1,0 +1,138 @@
+package com.example.autotrap;
+
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockFalling;
+import net.minecraft.block.ITileEntityProvider;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.monster.IMob;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemBlock;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.util.BlockPos;
+import net.minecraft.util.EnumFacing;
+import net.minecraft.util.MathHelper;
+import net.minecraft.util.MovingObjectPosition;
+import net.minecraft.util.Vec3;
+
+public final class TrapUtil {
+
+    public static final double BUCKET_REACH = 4.5;
+    public static final float AIM_TOLERANCE = 2.0F;
+
+    private TrapUtil() {}
+
+    /** Vira a camera para o ponto. Retorna true se ja estava mirando. */
+    public static boolean lookAt(EntityPlayerSP p, Vec3 eyes, Vec3 aim) {
+        double dx = aim.xCoord - eyes.xCoord;
+        double dy = aim.yCoord - eyes.yCoord;
+        double dz = aim.zCoord - eyes.zCoord;
+        double hd = Math.sqrt(dx * dx + dz * dz);
+        float yaw = (float) (Math.atan2(dz, dx) * 180.0 / Math.PI) - 90.0F;
+        float pitch = (float) -(Math.atan2(dy, hd) * 180.0 / Math.PI);
+
+        float dyaw = MathHelper.wrapAngleTo180_float(yaw - p.rotationYaw);
+        float dpitch = pitch - p.rotationPitch;
+        if (Math.abs(dyaw) <= AIM_TOLERANCE && Math.abs(dpitch) <= AIM_TOLERANCE) return true;
+
+        p.rotationYaw += dyaw;
+        p.rotationPitch = MathHelper.clamp_float(pitch, -90.0F, 90.0F);
+        return false;
+    }
+
+    public static EntityLivingBase findTarget(Minecraft mc, double range) {
+        EntityLivingBase best = null;
+        double bestDist = range;
+        for (Object o : mc.theWorld.loadedEntityList) {
+            Entity e = (Entity) o;
+            if (!(e instanceof EntityLivingBase) || !e.isEntityAlive()) continue;
+            boolean isPlayer = e instanceof EntityPlayer && e != mc.thePlayer
+                    && !((EntityPlayer) e).isSpectator();
+            if (!(e instanceof IMob) && !isPlayer) continue;
+            double d = mc.thePlayer.getDistanceToEntity(e);
+            if (d <= bestDist) {
+                bestDist = d;
+                best = (EntityLivingBase) e;
+            }
+        }
+        return best;
+    }
+
+    public static int findBlockSlot(EntityPlayerSP player) {
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = player.inventory.getStackInSlot(i);
+            if (s == null || !(s.getItem() instanceof ItemBlock)) continue;
+            Block b = ((ItemBlock) s.getItem()).getBlock();
+            if (b instanceof BlockFalling || b instanceof ITileEntityProvider) continue;
+            return i;
+        }
+        return -1;
+    }
+
+    public static int findItemSlot(EntityPlayerSP player, Item item) {
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = player.inventory.getStackInSlot(i);
+            if (s != null && s.getItem() == item) return i;
+        }
+        return -1;
+    }
+
+    public static boolean isReplaceable(WorldClient w, BlockPos pos) {
+        return w.getBlockState(pos).getBlock().isReplaceable(w, pos);
+    }
+
+    public static Vec3 topPoint(BlockPos ground) {
+        return new Vec3(ground.getX() + 0.5, ground.getY() + 0.99, ground.getZ() + 0.5);
+    }
+
+    /** Lado aberto = vizinho do alvo mais perto de voce, com chao solido e livre. */
+    public static EnumFacing chooseGap(Minecraft mc, BlockPos feet, EnumFacing[] sides) {
+        WorldClient w = mc.theWorld;
+        EntityPlayerSP p = mc.thePlayer;
+        EnumFacing best = null;
+        double bestD = Double.MAX_VALUE;
+        for (EnumFacing dir : sides) {
+            BlockPos q = feet.offset(dir);
+            if (!w.isAirBlock(q)) continue;
+            if (!w.getBlockState(q.down()).getBlock().getMaterial().isSolid()) continue;
+            AxisAlignedBB qb = new AxisAlignedBB(q.getX(), q.getY(), q.getZ(),
+                    q.getX() + 1, q.getY() + 1, q.getZ() + 1);
+            if (p.getEntityBoundingBox().intersectsWith(qb)) continue;
+            double d = p.getDistanceSq(q.getX() + 0.5, q.getY() + 0.5, q.getZ() + 0.5);
+            if (d < bestD) { bestD = d; best = dir; }
+        }
+        return best;
+    }
+
+    /** 0 = ainda mirando, 1 = usou o balde, -1 = impossivel (longe ou algo no caminho). */
+    public static int useBucket(Minecraft mc, int slot, Vec3 aim, BlockPos expect,
+                                EnumFacing face, boolean liquids) {
+        EntityPlayerSP p = mc.thePlayer;
+        Vec3 eyes = p.getPositionEyes(1.0F);
+        if (eyes.distanceTo(aim) > BUCKET_REACH - 0.1) return -1;
+        if (!lookAt(p, eyes, aim)) return 0;
+
+        // confere se o raio acerta o bloco esperado (evita lava no lugar errado)
+        Vec3 look = p.getLook(1.0F);
+        Vec3 end = eyes.addVector(look.xCoord * BUCKET_REACH, look.yCoord * BUCKET_REACH,
+                look.zCoord * BUCKET_REACH);
+        MovingObjectPosition mop = mc.theWorld.rayTraceBlocks(eyes, end, liquids, !liquids, false);
+        if (mop == null || mop.typeOfHit != MovingObjectPosition.MovingObjectType.BLOCK
+                || !mop.getBlockPos().equals(expect)
+                || (face != null && mop.sideHit != face)) {
+            return -1;
+        }
+
+        int prev = p.inventory.currentItem;
+        p.inventory.currentItem = slot;
+        mc.playerController.sendUseItem(p, mc.theWorld, p.inventory.getStackInSlot(slot));
+        p.inventory.currentItem = prev;
+        p.swingItem();
+        return 1;
+    }
+}

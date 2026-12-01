@@ -129,7 +129,10 @@ public class AutoTrap {
         if (!pending) { finish(mc, "trap completa!"); return; }
 
         // so guia a mira se voce estiver segurando um bloco colocavel
-        if (!holdingBlock(p)) return;
+        if (!holdingBlock(p)) {
+            if (ticksLeft % 40 == 0) say(mc, "segure um bloco na mao.");
+            return;
+        }
 
         // ordem dos alvos: 4 lados, tampa, depois coluna de apoio (c1, c2) de cada lado
         List<BlockPos> order = new ArrayList<BlockPos>();
@@ -150,6 +153,7 @@ public class AutoTrap {
         }
 
         // ha blocos pendentes, mas nenhum ponto alcancavel agora (chegue mais perto)
+        if (idle % 20 == 0) say(mc, "nenhum ponto alcancavel, chegue mais perto.");
         if (++idle > MAX_IDLE) finish(mc, "sem alcance para os blocos restantes.");
     }
 
@@ -182,7 +186,9 @@ public class AutoTrap {
             if (d > REACH) continue;
 
             // nada no caminho entre seus olhos e a face
-            MovingObjectPosition mop = w.rayTraceBlocks(eyes, hit, false, true, false);
+            Vec3 end = eyes.addVector((hit.xCoord - eyes.xCoord) * 1.1,
+                    (hit.yCoord - eyes.yCoord) * 1.1, (hit.zCoord - eyes.zCoord) * 1.1);
+            MovingObjectPosition mop = w.rayTraceBlocks(eyes, end, false, true, false);
             if (mop == null || mop.typeOfHit != MovingObjectPosition.MovingObjectType.BLOCK
                     || !mop.getBlockPos().equals(support)) continue;
 

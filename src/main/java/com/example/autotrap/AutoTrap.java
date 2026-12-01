@@ -3,7 +3,6 @@ package com.example.autotrap;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockFalling;
 import net.minecraft.block.ITileEntityProvider;
-import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.EntityPlayerSP;
 import net.minecraft.client.multiplayer.WorldClient;
@@ -12,8 +11,6 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.monster.IMob;
 import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.init.Items;
-import net.minecraft.item.Item;
 import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.AxisAlignedBB;
@@ -31,34 +28,36 @@ import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 import org.lwjgl.input.Keyboard;
 
-@Mod(modid = "autotrap", name = "AutoTrap", version = "1.2",
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * AutoTrap (guia de mira): NAO coloca blocos. Gira a camera suavemente ate o
+ * proximo ponto onde voce deve colocar um bloco. Quem clica e voce.
+ * Use apenas em singleplayer ou em servidores que permitam.
+ */
+@Mod(modid = "autotrap", name = "AutoTrap", version = "1.3",
         clientSideOnly = true, acceptedMinecraftVersions = "[1.8.9]")
 public class AutoTrap {
 
     // ----- configuracoes -----
     private static final double TRAP_RANGE = 5.0;
-    private static final double REACH = 4.5;
-    private static final double BUCKET_REACH = 4.5;
+    private static final double REACH = 5.0;
     private static final float AIM_TOLERANCE = 2.0F;
-    private static final int DELAY_TICKS = 0;      // ticks entre blocos (0 = o mais rapido)
-    private static final int MAX_TICKS = 200;
-    private static final boolean USE_OBSIDIAN = true;
+    private static final float AIM_SPEED = 180.0F;  // graus maximos por tick (180 = mira em 1 tick)
+    private static final int MAX_TICKS = 600;
+    private static final int MAX_IDLE = 60;         // ticks sem nenhum ponto alcancavel
     // -------------------------
 
-    private static final int FAIL = 0, PLACED = 1, AIMING = 2;
     private static final EnumFacing[] SIDES = {
             EnumFacing.NORTH, EnumFacing.SOUTH, EnumFacing.EAST, EnumFacing.WEST};
 
     private final KeyBinding toggleKey =
-            new KeyBinding("AutoTrap (1 trap)", Keyboard.KEY_G, "AutoTrap");
+            new KeyBinding("AutoTrap (guia de mira)", Keyboard.KEY_G, "AutoTrap");
 
     private boolean active = false;
     private EntityLivingBase target;
-    private int ticksLeft, cooldown, idle;
-    private int obsPhase = 0;      // 0 nada, 1 falta agua, 2 falta recolher agua
-    private boolean obsTried = false;
-    private BlockPos obsWater;
-    private BlockPos lavaCover;    // celula com lava que precisa ser coberta se der erro
+    private int ticksLeft, idle;
 
     @Mod.EventHandler
     public void init(FMLInitializationEvent event) {
@@ -84,7 +83,6 @@ public class AutoTrap {
             finish(mc, "alvo perdido.");
             return;
         }
-        if (cooldown > 0) { cooldown--; return; }
         step(mc);
     }
 
@@ -94,18 +92,13 @@ public class AutoTrap {
         target = t;
         active = true;
         ticksLeft = MAX_TICKS;
-        cooldown = 0;
         idle = 0;
-        obsPhase = 0;
-        obsTried = !USE_OBSIDIAN;
-        lavaCover = null;
-        say(mc, "trap em " + t.getName());
+        say(mc, "guiando mira em " + t.getName());
     }
 
     private void finish(Minecraft mc, String msg) {
         active = false;
         target = null;
-        obsPhase = 0;
         say(mc, msg);
     }
 
@@ -116,198 +109,64 @@ public class AutoTrap {
     }
 
     // ---------------------------------------------------------------
-    // Logica principal (blocos primeiro, obsidian depois)
+    // Logica principal: so guia a mira, nunca coloca nada
     // ---------------------------------------------------------------
     private void step(Minecraft mc) {
         WorldClient w = mc.theWorld;
         EntityPlayerSP p = mc.thePlayer;
 
-        if (obsPhase != 0) { obsidianStep(mc); return; }
-
-        int blockSlot = findBlockSlot(p);
         BlockPos feet = new BlockPos(
                 MathHelper.floor_double(target.posX),
                 MathHelper.floor_double(target.posY),
                 MathHelper.floor_double(target.posZ));
+        BlockPos cap = feet.up(2);
 
-        // seguranca: se sobrou lava, cobre com bloco
-        if (lavaCover != null) {
-            if (w.getBlockState(lavaCover).getBlock().getMaterial() != Material.lava) {
-                lavaCover = null;
-            } else if (blockSlot >= 0 && tryPlace(mc, lavaCover, blockSlot) != FAIL) {
-                return;
-            }
+        // trap completa quando os 4 lados e a tampa estiverem preenchidos
+        boolean pending = isReplaceable(w, cap);
+        for (EnumFacing dir : SIDES) {
+            if (isReplaceable(w, feet.offset(dir))) pending = true;
+        }
+        if (!pending) { finish(mc, "trap completa!"); return; }
+
+        // so guia a mira se voce estiver segurando um bloco colocavel
+        if (!holdingBlock(p)) return;
+
+        // ordem dos alvos: 4 lados, tampa, depois coluna de apoio (c1, c2) de cada lado
+        List<BlockPos> order = new ArrayList<BlockPos>();
+        for (EnumFacing dir : SIDES) order.add(feet.offset(dir));
+        order.add(cap);
+        for (EnumFacing dir : SIDES) {
+            order.add(feet.up().offset(dir));
+            order.add(feet.up(2).offset(dir));
         }
 
-        boolean pending = false;
-
-        // 1) blocos na parte de baixo (4 lados, altura dos pes)
-        for (EnumFacing dir : SIDES) {
-            BlockPos pos = feet.offset(dir);
+        for (BlockPos pos : order) {
             if (!isReplaceable(w, pos)) continue;
-            pending = true;
-            if (blockSlot >= 0 && tryPlace(mc, pos, blockSlot) != FAIL) return;
-        }
-
-        // 2) tampa na cabeca (com coluna de apoio de 2 blocos num dos lados)
-        BlockPos cap = feet.up(2);
-        if (isReplaceable(w, cap)) {
-            pending = true;
-            if (blockSlot >= 0) {
-                if (tryPlace(mc, cap, blockSlot) != FAIL) return;
-                for (EnumFacing dir : SIDES) {
-                    BlockPos c1 = feet.up().offset(dir);
-                    BlockPos c2 = feet.up(2).offset(dir);
-                    if (isReplaceable(w, c1)) {
-                        if (tryPlace(mc, c1, blockSlot) != FAIL) return;
-                    } else if (isReplaceable(w, c2)) {
-                        if (tryPlace(mc, c2, blockSlot) != FAIL) return;
-                    }
-                }
-            }
-        }
-
-        // ainda faltam blocos: espera / desiste se passar muito tempo
-        if (pending) {
-            if (++idle > 20) finish(mc, "sem alcance ou sem blocos na hotbar.");
+            Vec3 aim = findAimPoint(mc, pos);
+            if (aim == null) continue;
+            idle = 0;
+            guideTo(p, p.getPositionEyes(1.0F), aim);
             return;
         }
 
-        // 3) so depois dos blocos: lava na cabeca do alvo + agua do lado (obsidian)
-        if (!obsTried) {
-            if (tryObsidian(mc, feet)) return;
-            obsTried = true;
-        }
-
-        if (lavaCover == null) finish(mc, "trap completa!");
+        // ha blocos pendentes, mas nenhum ponto alcancavel agora (chegue mais perto)
+        if (++idle > MAX_IDLE) finish(mc, "sem alcance para os blocos restantes.");
     }
 
     // ---------------------------------------------------------------
-    // Obsidian na CABECA: lava na celula da cabeca, agua do lado, recolhe a agua
+    // Acha o ponto onde voce deve clicar para colocar um bloco em 'pos'
     // ---------------------------------------------------------------
-    private boolean tryObsidian(Minecraft mc, BlockPos feet) {
+    private Vec3 findAimPoint(Minecraft mc, BlockPos pos) {
         WorldClient w = mc.theWorld;
         EntityPlayerSP p = mc.thePlayer;
-
-        int lavaSlot = findItemSlot(p, Items.lava_bucket);
-        int waterSlot = findItemSlot(p, Items.water_bucket);
-        if (lavaSlot < 0 || waterSlot < 0) return false;
-
-        BlockPos head = feet.up();
-        BlockPos cap = feet.up(2);
-
-        // a tampa precisa existir e a celula da cabeca precisa estar livre
-        if (!w.getBlockState(cap).getBlock().getMaterial().isSolid()) return false;
-        if (!w.isAirBlock(head)) return false;
-
-        // lado da agua: celula vizinha da cabeca (altura da cabeca) mais perto de voce,
-        // apoiada na parede de pedra que ja foi colocada
-        BlockPos bestQ = null;
-        double bestD = Double.MAX_VALUE;
-        for (EnumFacing dir : SIDES) {
-            BlockPos q = head.offset(dir);
-            if (!w.isAirBlock(q) || !w.getBlockState(q.down()).getBlock().getMaterial().isSolid()) continue;
-            AxisAlignedBB qb = new AxisAlignedBB(q.getX(), q.getY(), q.getZ(),
-                    q.getX() + 1, q.getY() + 1, q.getZ() + 1);
-            if (p.getEntityBoundingBox().intersectsWith(qb)) continue;
-            double d = p.getDistanceSq(q.getX() + 0.5, q.getY() + 0.5, q.getZ() + 0.5);
-            if (d < bestD) { bestD = d; bestQ = q; }
-        }
-        if (bestQ == null) return false;
-
-        // lava: clica na face de baixo da tampa -> lava cai na celula da cabeca
-        int r = useBucket(mc, lavaSlot, bottomPoint(cap), cap, EnumFacing.DOWN, false);
-        if (r == 0) return true;   // ainda mirando
-        if (r < 0) return false;   // nao da, termina so com blocos
-
-        obsPhase = 1;
-        obsWater = bestQ;
-        lavaCover = head;          // se der erro, cobre a lava da cabeca
-        obsTried = true;
-        cooldown = DELAY_TICKS;
-        return true;
-    }
-
-    private void obsidianStep(Minecraft mc) {
-        WorldClient w = mc.theWorld;
-        EntityPlayerSP p = mc.thePlayer;
-
-        if (obsPhase == 1) {
-            int ws = findItemSlot(p, Items.water_bucket);
-            if (ws < 0) { obsPhase = 0; return; }
-            BlockPos ground = obsWater.down();
-            int r = useBucket(mc, ws, topPoint(ground), ground, EnumFacing.UP, false);
-            if (r == 0) return;
-            if (r < 0) { obsPhase = 0; return; }   // lavaCover cobre a lava depois
-            obsPhase = 2;
-            cooldown = DELAY_TICKS;
-            return;
-        }
-
-        if (obsPhase == 2) {
-            if (w.getBlockState(obsWater).getBlock().getMaterial() != Material.water) {
-                obsPhase = 0;
-                return;
-            }
-            int bs = findItemSlot(p, Items.bucket);
-            if (bs < 0) { obsPhase = 0; return; }
-            Vec3 aim = new Vec3(obsWater.getX() + 0.5, obsWater.getY() + 0.9, obsWater.getZ() + 0.5);
-            int r = useBucket(mc, bs, aim, obsWater, null, true);
-            if (r == 0) return;
-            obsPhase = 0;          // recolheu, ou nao deu (a agua fica la)
-            cooldown = DELAY_TICKS;
-        }
-    }
-
-    /** 0 = ainda mirando, 1 = usou o balde, -1 = impossivel (longe ou algo no caminho). */
-    private int useBucket(Minecraft mc, int slot, Vec3 aim, BlockPos expect,
-                          EnumFacing face, boolean liquids) {
-        EntityPlayerSP p = mc.thePlayer;
-        Vec3 eyes = p.getPositionEyes(1.0F);
-        if (eyes.distanceTo(aim) > BUCKET_REACH - 0.1) return -1;
-        if (!lookAt(p, eyes, aim)) return 0;
-
-        // confere se o raio acerta o bloco esperado (evita lava no lugar errado)
-        Vec3 look = p.getLook(1.0F);
-        Vec3 end = eyes.addVector(look.xCoord * BUCKET_REACH, look.yCoord * BUCKET_REACH,
-                look.zCoord * BUCKET_REACH);
-        MovingObjectPosition mop = mc.theWorld.rayTraceBlocks(eyes, end, liquids, !liquids, false);
-        if (mop == null || mop.typeOfHit != MovingObjectPosition.MovingObjectType.BLOCK
-                || !mop.getBlockPos().equals(expect)
-                || (face != null && mop.sideHit != face)) {
-            return -1;
-        }
-
-        int prev = p.inventory.currentItem;
-        p.inventory.currentItem = slot;
-        mc.playerController.sendUseItem(p, mc.theWorld, p.inventory.getStackInSlot(slot));
-        p.inventory.currentItem = prev;
-        p.swingItem();
-        return 1;
-    }
-
-    private Vec3 topPoint(BlockPos ground) {
-        return new Vec3(ground.getX() + 0.5, ground.getY() + 0.99, ground.getZ() + 0.5);
-    }
-
-    private Vec3 bottomPoint(BlockPos block) {
-        return new Vec3(block.getX() + 0.5, block.getY() + 0.01, block.getZ() + 0.5);
-    }
-
-    // ---------------------------------------------------------------
-    // Colocar blocos normais
-    // ---------------------------------------------------------------
-    private int tryPlace(Minecraft mc, BlockPos pos, int slot) {
-        WorldClient w = mc.theWorld;
-        EntityPlayerSP p = mc.thePlayer;
-
-        if (!isReplaceable(w, pos)) return FAIL;
 
         AxisAlignedBB box = new AxisAlignedBB(pos.getX(), pos.getY(), pos.getZ(),
                 pos.getX() + 1, pos.getY() + 1, pos.getZ() + 1);
-        if (p.getEntityBoundingBox().intersectsWith(box)) return FAIL;
+        if (p.getEntityBoundingBox().intersectsWith(box)) return null;
 
         Vec3 eyes = p.getPositionEyes(1.0F);
+        Vec3 best = null;
+        double bestD = Double.MAX_VALUE;
 
         for (EnumFacing side : EnumFacing.values()) {
             BlockPos support = pos.offset(side);
@@ -319,29 +178,24 @@ public class AutoTrap {
                     support.getX() + 0.5 + face.getFrontOffsetX() * 0.5,
                     support.getY() + 0.5 + face.getFrontOffsetY() * 0.5,
                     support.getZ() + 0.5 + face.getFrontOffsetZ() * 0.5);
-            if (eyes.distanceTo(hit) > REACH) continue;
+            double d = eyes.distanceTo(hit);
+            if (d > REACH) continue;
 
-            if (!lookAt(p, eyes, hit)) return AIMING;
+            // nada no caminho entre seus olhos e a face
+            MovingObjectPosition mop = w.rayTraceBlocks(eyes, hit, false, true, false);
+            if (mop == null || mop.typeOfHit != MovingObjectPosition.MovingObjectType.BLOCK
+                    || !mop.getBlockPos().equals(support)) continue;
 
-            int prev = p.inventory.currentItem;
-            p.inventory.currentItem = slot;
-            boolean ok = mc.playerController.onPlayerRightClick(
-                    p, w, p.inventory.getStackInSlot(slot), support, face, hit);
-            p.inventory.currentItem = prev;
-            if (ok) {
-                p.swingItem();
-                cooldown = DELAY_TICKS;
-                return PLACED;
-            }
+            if (d < bestD) { bestD = d; best = hit; }
         }
-        return FAIL;
+        return best;
     }
 
     // ---------------------------------------------------------------
     // Utilitarios
     // ---------------------------------------------------------------
-    /** Vira a camera para o ponto. Retorna true se ja estava mirando. */
-    private boolean lookAt(EntityPlayerSP p, Vec3 eyes, Vec3 aim) {
+    /** Gira a camera em direcao ao ponto, no maximo AIM_SPEED graus por tick. */
+    private void guideTo(EntityPlayerSP p, Vec3 eyes, Vec3 aim) {
         double dx = aim.xCoord - eyes.xCoord;
         double dy = aim.yCoord - eyes.yCoord;
         double dz = aim.zCoord - eyes.zCoord;
@@ -351,11 +205,19 @@ public class AutoTrap {
 
         float dyaw = MathHelper.wrapAngleTo180_float(yaw - p.rotationYaw);
         float dpitch = pitch - p.rotationPitch;
-        if (Math.abs(dyaw) <= AIM_TOLERANCE && Math.abs(dpitch) <= AIM_TOLERANCE) return true;
+        if (Math.abs(dyaw) <= AIM_TOLERANCE && Math.abs(dpitch) <= AIM_TOLERANCE) return;
 
-        p.rotationYaw += dyaw;
-        p.rotationPitch = MathHelper.clamp_float(pitch, -90.0F, 90.0F);
-        return false;
+        p.rotationYaw += MathHelper.clamp_float(dyaw, -AIM_SPEED, AIM_SPEED);
+        p.rotationPitch = MathHelper.clamp_float(
+                p.rotationPitch + MathHelper.clamp_float(dpitch, -AIM_SPEED, AIM_SPEED),
+                -90.0F, 90.0F);
+    }
+
+    private boolean holdingBlock(EntityPlayerSP p) {
+        ItemStack s = p.inventory.getCurrentItem();
+        if (s == null || !(s.getItem() instanceof ItemBlock)) return false;
+        Block b = ((ItemBlock) s.getItem()).getBlock();
+        return !(b instanceof BlockFalling) && !(b instanceof ITileEntityProvider);
     }
 
     private EntityLivingBase findTarget(Minecraft mc) {
@@ -374,25 +236,6 @@ public class AutoTrap {
             }
         }
         return best;
-    }
-
-    private int findBlockSlot(EntityPlayerSP player) {
-        for (int i = 0; i < 9; i++) {
-            ItemStack s = player.inventory.getStackInSlot(i);
-            if (s == null || !(s.getItem() instanceof ItemBlock)) continue;
-            Block b = ((ItemBlock) s.getItem()).getBlock();
-            if (b instanceof BlockFalling || b instanceof ITileEntityProvider) continue;
-            return i;
-        }
-        return -1;
-    }
-
-    private int findItemSlot(EntityPlayerSP player, Item item) {
-        for (int i = 0; i < 9; i++) {
-            ItemStack s = player.inventory.getStackInSlot(i);
-            if (s != null && s.getItem() == item) return i;
-        }
-        return -1;
     }
 
     private boolean isReplaceable(WorldClient w, BlockPos pos) {
